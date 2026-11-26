@@ -141,15 +141,57 @@ runs:
         printf '%s' "$KEY" > "$OUTPUT/$KEY.txt"
 
     - name: Upload Pages artifact
+      id: upload
       if: inputs.upload == 'true'
       uses: actions/upload-pages-artifact@v3
       with:
         path: ${{ steps.build.outputs.output-dir }}
 
+    # By the ID the upload returns. deploy-pages looks it up by name, in a list that can lag the upload by seconds
     - name: Deploy to GitHub Pages
       id: deployment
       if: inputs.deploy == 'true' && inputs.upload == 'true'
-      uses: actions/deploy-pages@v4
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+      run: |
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::No OIDC token, the job needs id-token: write"
+          exit 1
+        fi
+
+        oidc=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+        echo "::add-mask::$oidc"
+        created=$(gh api -X POST "repos/$GITHUB_REPOSITORY/pages/deployments" \
+          -F artifact_id="$ARTIFACT_ID" -f pages_build_version="$GITHUB_SHA" -f oidc_token="$oidc")
+        id=$(jq -r '.id // (.status_url | split("/") | last)' <<< "$created")
+        echo "Created deployment $id from artifact $ARTIFACT_ID"
+
+        # The statuses deploy-pages treats as final, everything else is still in progress
+        deadline=$((SECONDS + 600))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+          sleep 5
+          status=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments/$id" --jq .status) || continue
+          case "$status" in
+            succeed)
+              echo "page_url=$(jq -r .page_url <<< "$created")" >> "$GITHUB_OUTPUT"
+              echo "Deployed"
+              exit 0
+              ;;
+            deployment_failed | deployment_perms_error | deployment_content_failed | deployment_cancelled | deployment_lost)
+              echo "::error::Pages deployment $id ended as $status"
+              exit 1
+              ;;
+            *)
+              echo "Current status: $status"
+              ;;
+          esac
+        done
+
+        gh api -X POST "repos/$GITHUB_REPOSITORY/pages/deployments/$id/cancel" > /dev/null || true
+        echo "::error::Pages deployment $id did not finish in 10 minutes, cancelled it"
+        exit 1
 
     # After the deploy, or Cloudflare can fetch and cache the old site again
     - name: Purge Cloudflare cache
